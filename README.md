@@ -82,7 +82,7 @@ path = "/dev/shm/gamebox-win11"
 
 Gunakan path shared memory berbeda untuk setiap VM. Untuk kvmfr, muat modul sesuai panduan Looking Glass, siapkan akses pengguna, lalu ganti path dengan `/dev/kvmfr0` atau perangkat kvmfr yang dialokasikan. Ukuran dari `--dry-run` harus cocok dengan ukuran kvmfr (32 MiB untuk contoh 1080p SDR di atas). Jalankan `gamebox view win11` setelah VM menyala dan Looking Glass Host berjalan. GameBox tidak menyiapkan SPICE; input dan audio memerlukan evdev/perangkat terpisah atau keluaran audio dari GPU.
 
-Berikan akses baca ke perangkat input yang dipilih saja. Tekan kedua tombol **Ctrl** bersamaan untuk mengalihkan grab keyboard/mouse antara Linux dan VM; siapkan perangkat kontrol kedua pada percobaan pertama. Untuk hugepages, reservasi memori dan mount hugetlbfs sebelum mengatur path. Default disk adalah `aio = "native"` dengan `cache=none`; `io_uring` membutuhkan dukungan kernel dan QEMU. Pilih CPU pinning berdasarkan topologi host, bukan menyalin daftar di atas tanpa memeriksa.
+Berikan akses baca ke perangkat input yang dipilih saja. Jika mengatur `mouse`, atur juga `keyboard`: kedua tombol **Ctrl** pada keyboard itu mengalihkan grab keyboard/mouse antara Linux dan VM. Siapkan perangkat kontrol kedua pada percobaan pertama. Untuk hugepages, reservasi memori dan mount hugetlbfs sebelum mengatur path. Default disk adalah `aio = "native"` dengan `cache=none`; `io_uring` membutuhkan dukungan kernel dan QEMU. Pilih CPU pinning berdasarkan topologi host, bukan menyalin daftar di atas tanpa memeriksa.
 
 ## Belum diuji
 

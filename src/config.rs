@@ -99,6 +99,10 @@ impl Vm {
             self.pin_cpus.is_empty() || self.pin_cpus.len() == usize::from(self.cores),
             "pin_cpus harus berisi satu CPU host per core VM"
         );
+        ensure!(
+            self.mouse.is_none() || self.keyboard.is_some(),
+            "mouse evdev memerlukan keyboard evdev untuk melepaskan grab dengan kedua tombol Ctrl"
+        );
         for path in [
             &self.windows_iso,
             &self.virtio_iso,
@@ -378,6 +382,21 @@ mod tests {
         for bdf in ["../../etc", "0000:0a:ff.0", "0000:0a:00.8", "0000:0A:00.0"] {
             assert!(!valid_bdf(bdf));
         }
+    }
+
+    #[test]
+    fn mouse_requires_keyboard_for_the_grab_toggle() -> Result<()> {
+        let mut vm: Vm = toml::from_str("mouse = '/dev/input/event1'")?;
+        assert!(
+            vm.validate()
+                .unwrap_err()
+                .to_string()
+                .contains("mouse evdev memerlukan keyboard evdev")
+        );
+        vm.keyboard = Some("/dev/input/event2".into());
+        vm.validate()?;
+        vm.mouse = None;
+        vm.validate()
     }
 
     #[test]
