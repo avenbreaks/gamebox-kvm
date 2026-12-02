@@ -222,7 +222,11 @@ impl<'a> Launch<'a> {
         validate_host_cpus(&self.vm.pin_cpus)?;
         if let Some(lg) = &self.vm.looking_glass {
             if lg.path.starts_with("/dev/shm") {
-                open_shm(&lg.path, unsafe { libc::geteuid() })?;
+                prepare_shm(
+                    &lg.path,
+                    unsafe { libc::geteuid() },
+                    lg.size_mib()? * 1024 * 1024,
+                )?;
             } else {
                 ensure!(
                     fs::metadata(&lg.path).is_ok_and(|m| m.file_type().is_char_device()),
@@ -241,7 +245,7 @@ impl<'a> Launch<'a> {
     }
 }
 
-fn open_shm(path: &Path, uid: u32) -> Result<File> {
+fn prepare_shm(path: &Path, uid: u32, size: u64) -> Result<()> {
     let file = OpenOptions::new()
         .read(true)
         .write(true)
@@ -257,7 +261,11 @@ fn open_shm(path: &Path, uid: u32) -> Result<File> {
         "Shared memory harus berkas biasa milik pengguna GameBox: {}",
         path.display()
     );
-    Ok(file)
+    if metadata.len() < size {
+        file.set_len(size)
+            .with_context(|| format!("Gagal memperbesar shared memory: {}", path.display()))?;
+    }
+    Ok(())
 }
 
 fn qemu_path(path: &Path) -> Result<String> {
@@ -517,19 +525,33 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("shm");
         let uid = unsafe { libc::geteuid() };
-        let file = open_shm(&path, uid)?;
-        assert_eq!(file.metadata()?.mode() & 0o117, 0);
+        prepare_shm(&path, uid, 32)?;
+        assert_eq!(fs::metadata(&path)?.mode() & 0o117, 0);
         let foreign_uid = uid.wrapping_add(1);
         assert!(
-            open_shm(&path, foreign_uid)
+            prepare_shm(&path, foreign_uid, 64)
                 .unwrap_err()
                 .to_string()
                 .contains("milik pengguna GameBox")
         );
         let link = dir.path().join("link");
         symlink(&path, &link)?;
-        assert!(open_shm(&link, uid).is_err());
-        assert!(open_shm(dir.path(), uid).is_err());
+        assert!(prepare_shm(&link, uid, 64).is_err());
+        assert!(prepare_shm(dir.path(), uid, 64).is_err());
+        assert_eq!(fs::metadata(&path)?.len(), 32);
+        Ok(())
+    }
+
+    #[test]
+    fn shared_memory_grows_without_truncating_existing_data() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("shm");
+        let uid = unsafe { libc::geteuid() };
+        fs::write(&path, b"test")?;
+        prepare_shm(&path, uid, 8)?;
+        assert_eq!(fs::read(&path)?, b"test\0\0\0\0");
+        prepare_shm(&path, uid, 4)?;
+        assert_eq!(fs::metadata(&path)?.len(), 8);
         Ok(())
     }
 
