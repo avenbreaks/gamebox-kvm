@@ -21,8 +21,8 @@ Pastikan `~/.cargo/bin` ada di `PATH`. Aktifkan VT-x/SVM di BIOS/UEFI dan pastik
 `cargo install --locked --path .` memasang dua program: `gamebox` (CLI) dan `gamebox-gui` (manajer desktop untuk X11/Wayland). Jalankan `gamebox-gui` dari terminal. GUI dan CLI memakai pustaka VM dan konfigurasi yang sama.
 
 1. Klik **Periksa host** untuk melihat diagnostik KVM/QEMU yang sama dengan `gamebox doctor`.
-2. Klik **VM baru**. Beri nama, pilih **ISO Windows** dan (opsional) ISO **virtio-win**, lalu atur CPU, RAM, disk, GPU opsional, Secure Boot, dan TPM. Untuk instalasi pertama, biarkan GPU passthrough kosong. Pemilih berkas memakai portal desktop atau Zenity; jika pemilih tidak terbuka, masukkan path absolut ke ISO di kolom.
-3. Klik **Buat VM**, pilih VM dari daftar, lalu klik **Mulai**. Jendela QEMU yang terpisah menampilkan installer Windows. Klik **Matikan** untuk meminta sistem tamu berhenti lewat ACPI. **Lihat** hanya aktif jika Looking Glass telah dikonfigurasi dan kliennya terpasang.
+2. Klik **VM baru**. Beri nama, pilih **ISO Windows** dan ISO **virtio-win**, lalu atur CPU, RAM, disk, GPU opsional, Secure Boot, dan TPM. Untuk instalasi pertama, biarkan GPU passthrough kosong. Pemilih berkas memakai portal desktop atau Zenity; jika pemilih tidak terbuka, masukkan path absolut ke ISO di kolom.
+3. Klik **Buat VM**, pilih VM dari daftar, lalu klik **Mulai**. Jendela QEMU yang terpisah menampilkan installer Windows. Di installer, muat driver **viostor** dari ISO virtio-win agar disk virtual terlihat. Klik **Matikan** untuk meminta sistem tamu berhenti lewat ACPI. **Lihat** hanya aktif jika Looking Glass telah dikonfigurasi dan kliennya terpasang.
 
 Ini memasang Windows baru pada disk virtual; belum ada fitur untuk mengimpor disk Windows dari dual-boot atau VM VirtualBox.
 

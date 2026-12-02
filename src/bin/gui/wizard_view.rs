@@ -207,7 +207,7 @@ fn step_body(ui: &mut Ui, wizard: &mut Wizard) -> Option<Intent> {
             if media_row(
                 ui,
                 "ISO virtio-win",
-                "Opsional · driver disk dan jaringan untuk Windows.",
+                "Wajib · muat driver viostor agar disk terlihat saat instalasi.",
                 &mut draft.virtio_iso,
             ) {
                 return Some(Intent::Pick(Media::Virtio));
@@ -357,15 +357,7 @@ fn step_body(ui: &mut Ui, wizard: &mut Wizard) -> Option<Intent> {
                 .show(ui, |ui| {
                     row(ui, "Nama", &draft.name);
                     row(ui, "ISO Windows", &draft.windows_iso);
-                    row(
-                        ui,
-                        "ISO virtio-win",
-                        if draft.virtio_iso.is_empty() {
-                            "—"
-                        } else {
-                            &draft.virtio_iso
-                        },
-                    );
+                    row(ui, "ISO virtio-win", &draft.virtio_iso);
                     row(
                         ui,
                         "Perangkat keras",

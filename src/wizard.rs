@@ -102,9 +102,11 @@ impl Draft {
             }
             1 => {
                 iso(&self.windows_iso, "Windows")?;
-                if !self.virtio_iso.trim().is_empty() {
-                    iso(&self.virtio_iso, "virtio-win")?;
-                }
+                ensure!(
+                    !self.virtio_iso.trim().is_empty(),
+                    "ISO virtio-win wajib agar installer Windows dapat memuat driver dan melihat disk virtual"
+                );
+                iso(&self.virtio_iso, "virtio-win")?;
             }
             2 => {
                 ensure!(
@@ -133,9 +135,7 @@ impl Draft {
             self.validate_step(step, names)?;
         }
         self.vm.windows_iso = Some(iso(&self.windows_iso, "Windows")?);
-        self.vm.virtio_iso = (!self.virtio_iso.trim().is_empty())
-            .then(|| iso(&self.virtio_iso, "virtio-win"))
-            .transpose()?;
+        self.vm.virtio_iso = Some(iso(&self.virtio_iso, "virtio-win")?);
         self.vm.validate()?;
         Ok((self.name, self.vm))
     }
@@ -192,9 +192,20 @@ mod tests {
         draft.virtio_iso = "/missing.iso".into();
         assert!(draft.validate_step(1, &[]).is_err());
         draft.virtio_iso.clear();
+        assert!(
+            draft
+                .validate_step(1, &[])
+                .unwrap_err()
+                .to_string()
+                .contains("melihat disk virtual")
+        );
+        let drivers = dir.path().join("virtio-win.iso");
+        fs::write(&drivers, "fixture")?;
+        draft.virtio_iso = drivers.display().to_string();
         let (name, vm) = draft.finish(&[])?;
         assert_eq!(name, "win11");
         assert_eq!(vm.windows_iso.as_deref(), Some(path.as_path()));
+        assert_eq!(vm.virtio_iso.as_deref(), Some(drivers.as_path()));
         assert!(vm.secure_boot && vm.tpm);
         Ok(())
     }
