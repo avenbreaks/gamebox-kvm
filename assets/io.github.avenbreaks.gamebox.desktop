@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=GameBox
+Comment=Kelola mesin virtual Windows dengan QEMU/KVM
+Exec=gamebox-gui
+Icon=computer
+Terminal=false
+Categories=System;Emulator;

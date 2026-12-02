@@ -9,7 +9,7 @@ use std::{
     process::Command,
 };
 
-#[derive(Debug, Serialize, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct Vm {
     pub cores: u16,
@@ -21,6 +21,8 @@ pub struct Vm {
     pub firmware_code: Option<PathBuf>,
     pub firmware_vars: Option<PathBuf>,
     pub secure_boot: bool,
+    #[serde(skip_serializing_if = "enabled")]
+    pub tpm: bool,
     pub looking_glass: Option<LookingGlass>,
     pub keyboard: Option<PathBuf>,
     pub mouse: Option<PathBuf>,
@@ -41,6 +43,7 @@ impl Default for Vm {
             firmware_code: None,
             firmware_vars: None,
             secure_boot: false,
+            tpm: true,
             looking_glass: None,
             keyboard: None,
             mouse: None,
@@ -51,6 +54,10 @@ impl Default for Vm {
     }
 }
 
+fn enabled(value: &bool) -> bool {
+    *value
+}
+
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "snake_case")]
 pub enum Aio {
@@ -59,7 +66,7 @@ pub enum Aio {
     IoUring,
 }
 
-#[derive(Debug, Serialize, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct LookingGlass {
     pub width: u32,
@@ -159,7 +166,7 @@ pub fn valid_bdf(bdf: &str) -> bool {
         && u8::from_str_radix(&bdf[8..10], 16).is_ok_and(|slot| slot <= 31)
 }
 
-fn validate_name(name: &str) -> Result<()> {
+pub fn validate_name(name: &str) -> Result<()> {
     ensure!(
         !name.is_empty()
             && name.len() <= 40
@@ -172,6 +179,7 @@ fn validate_name(name: &str) -> Result<()> {
     Ok(())
 }
 
+#[derive(Clone)]
 pub struct Store(pub PathBuf);
 
 pub struct Paths {

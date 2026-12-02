@@ -1,6 +1,6 @@
 use crate::{
     config::{Aio, Paths, Vm, firmware, on_path},
-    host::kvm_open,
+    host::{Pci, kvm_open},
     qmp::{Qmp, SOCKET},
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -9,6 +9,7 @@ use std::{
     os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
+    sync::mpsc,
     thread,
     time::{Duration, Instant},
 };
@@ -17,6 +18,22 @@ const QEMU: &str = "qemu-system-x86_64";
 const TPM_SOCKET: &str = "tpm.sock";
 const TPM_STATE: &str = "tpm-state";
 const TPM_LOG: &str = "swtpm.log";
+
+#[derive(Debug)]
+pub struct NvramMismatch(String);
+
+impl std::fmt::Display for NvramMismatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "Asal NVRAM OVMF tidak diketahui atau tidak cocok dengan konfigurasi firmware. \
+             Pulihkan konfigurasi sebelumnya atau cadangkan NVRAM dan jalankan gamebox start {} --reset-nvram.",
+            self.0
+        )
+    }
+}
+
+impl std::error::Error for NvramMismatch {}
 
 struct Launch<'a> {
     name: &'a str,
@@ -53,7 +70,7 @@ impl<'a> Launch<'a> {
         })
     }
 
-    fn command(&self) -> Result<Command> {
+    fn command(&self, pci: &Pci<'_>) -> Result<Command> {
         let Self {
             name,
             paths,
@@ -104,10 +121,11 @@ impl<'a> Launch<'a> {
         if vm.secure_boot {
             command.args(["-global", "driver=cfi.pflash01,property=secure,value=on"]);
         }
-        if *headless || !vm.gpu.is_empty() {
+        let display_passthrough = pci.has_display_device(&vm.gpu);
+        if *headless || display_passthrough {
             command.args(["-display", "none"]);
         }
-        if !vm.gpu.is_empty() {
+        if display_passthrough {
             command.args(["-vga", "none"]);
         }
         if let Some(path) = &vm.hugepages {
@@ -147,6 +165,9 @@ impl<'a> Launch<'a> {
                 "user,id=net0",
                 "-device",
                 "virtio-net-pci,netdev=net0",
+            ]);
+        if vm.tpm {
+            command.args([
                 "-chardev",
                 &format!("socket,id=chrtpm,path={TPM_SOCKET}"),
                 "-tpmdev",
@@ -154,6 +175,7 @@ impl<'a> Launch<'a> {
                 "-device",
                 "tpm-tis,tpmdev=tpm0",
             ]);
+        }
         for (id, iso, bus, boot) in [
             ("windows", &vm.windows_iso, "ide.0", ",bootindex=2"),
             ("virtio", &vm.virtio_iso, "ide.1", ""),
@@ -218,7 +240,10 @@ impl<'a> Launch<'a> {
             kvm_open().context("KVM tidak dapat diakses; jalankan gamebox doctor")?;
         }
         ensure!(on_path(QEMU), "{QEMU} tidak ditemukan di PATH");
-        ensure!(on_path("swtpm"), "swtpm tidak ditemukan di PATH");
+        ensure!(
+            !self.vm.tpm || on_path("swtpm"),
+            "swtpm tidak ditemukan di PATH"
+        );
         validate_host_cpus(&self.vm.pin_cpus)?;
         if let Some(lg) = &self.vm.looking_glass {
             if lg.path.starts_with("/dev/shm") {
@@ -260,12 +285,9 @@ impl<'a> Launch<'a> {
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
                 Err(err) => return Err(err).context("Gagal membaca asal NVRAM OVMF"),
             };
-            ensure!(
-                matches,
-                "Asal NVRAM OVMF tidak diketahui atau tidak cocok dengan konfigurasi firmware. \
-                 Pulihkan konfigurasi sebelumnya atau cadangkan NVRAM dan jalankan gamebox start {} --reset-nvram.",
-                self.name
-            );
+            if !matches {
+                return Err(NvramMismatch(self.name.into()).into());
+            }
             return Ok(());
         }
 
@@ -466,7 +488,7 @@ pub fn start(
 ) -> Result<()> {
     let vm = paths.load()?;
     let launch = Launch::new(name, paths, &vm, tcg, headless)?;
-    let mut command = launch.command()?;
+    let mut command = launch.command(&Pci::host())?;
     if dry_run {
         let args = command
             .get_args()
@@ -483,8 +505,21 @@ pub fn start(
     ensure!(Qmp::connect(&paths.dir)?.is_none(), "VM sudah berjalan");
     launch.prepare(reset_nvram)?;
     remove_socket(paths.dir.join(SOCKET))?;
-    remove_socket(paths.dir.join(TPM_SOCKET))?;
-    let mut tpm = spawn_tpm(paths)?;
+    let tpm = if vm.tpm {
+        remove_socket(paths.dir.join(TPM_SOCKET))?;
+        let (tx, rx) = mpsc::channel::<Child>();
+        thread::Builder::new()
+            .name("gamebox-swtpm".into())
+            .spawn(move || {
+                if let Ok(mut child) = rx.recv() {
+                    let _ = child.wait();
+                }
+            })
+            .context("Gagal menyiapkan proses pemantau swtpm")?;
+        Some((tx, spawn_tpm(paths)?))
+    } else {
+        None
+    };
     let result = (|| {
         let output = command
             .stdin(Stdio::null())
@@ -506,11 +541,15 @@ pub fn start(
         }
         Ok(())
     })();
-    if let Err(err) = result {
-        let _ = tpm.kill();
-        let _ = tpm.wait();
-        return Err(err);
+    if let Some((reaper, mut child)) = tpm {
+        if result.is_err() {
+            let _ = child.kill();
+            let _ = child.wait();
+        } else if let Err(mpsc::SendError(mut child)) = reaper.send(child) {
+            let _ = child.wait();
+        }
     }
+    result?;
     println!(
         "VM {name} berjalan{}.",
         if tcg { " (TCG)" } else { " (KVM)" }
@@ -519,17 +558,32 @@ pub fn start(
 }
 
 pub fn status(paths: &Paths) -> Result<()> {
+    match state(paths)? {
+        State::Active(status) => println!("{status}"),
+        State::Stopped => println!("stopped"),
+    }
+    Ok(())
+}
+
+#[derive(Debug)]
+pub enum State {
+    Active(String),
+    Stopped,
+}
+
+pub fn state(paths: &Paths) -> Result<State> {
     let _lock = paths.lock()?;
     if let Some(mut qmp) = Qmp::connect(&paths.dir)? {
         let state = qmp.execute("query-status")?;
-        println!(
-            "{}",
-            state["status"].as_str().context("Status QMP tidak valid")?
-        );
+        Ok(State::Active(
+            state["status"]
+                .as_str()
+                .context("Status QMP tidak valid")?
+                .into(),
+        ))
     } else {
-        println!("stopped");
+        Ok(State::Stopped)
     }
-    Ok(())
 }
 
 pub fn stop(paths: &Paths, force: bool) -> Result<()> {
@@ -582,6 +636,64 @@ mod tests {
     use super::*;
     use crate::config::LookingGlass;
     use std::os::unix::fs::symlink;
+
+    #[test]
+    fn disables_virtual_video_only_for_display_passthrough() -> Result<()> {
+        let sysfs = tempfile::tempdir()?;
+        let pci = Pci(sysfs.path());
+        let paths = Paths {
+            dir: "/tmp/vm".into(),
+        };
+        let display = "0000:01:00.0";
+        let audio = "0000:01:00.1";
+        for (bdf, class) in [(display, "0x030200\n"), (audio, "0x040300\n")] {
+            let device = sysfs.path().join("devices").join(bdf);
+            fs::create_dir_all(&device)?;
+            fs::write(device.join("class"), class)?;
+        }
+        for (devices, headless, no_display, no_vga) in [
+            (vec![audio], false, false, false),
+            (vec![audio], true, true, false),
+            (vec![audio, display], false, true, true),
+            (vec!["0000:02:00.0"], false, false, false),
+        ] {
+            let vm = Vm {
+                gpu: devices.into_iter().map(String::from).collect(),
+                firmware_code: Some("/tmp/code.fd".into()),
+                firmware_vars: Some("/tmp/vars.fd".into()),
+                ..Vm::default()
+            };
+            let command = Launch::new("win", &paths, &vm, false, headless)?.command(&pci)?;
+            let args: Vec<_> = command.get_args().collect();
+            assert_eq!(
+                args.windows(2).any(|args| args == ["-display", "none"]),
+                no_display
+            );
+            assert_eq!(args.windows(2).any(|args| args == ["-vga", "none"]), no_vga);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn disables_tpm_when_requested() -> Result<()> {
+        let paths = Paths {
+            dir: "/tmp/vm".into(),
+        };
+        let vm = Vm {
+            tpm: false,
+            firmware_code: Some("/tmp/code.fd".into()),
+            firmware_vars: Some("/tmp/vars.fd".into()),
+            ..Vm::default()
+        };
+        let command = Launch::new("win", &paths, &vm, false, true)?.command(&Pci::host())?;
+        assert!(
+            !command
+                .get_args()
+                .any(|arg| arg == "-tpmdev" || arg == "-chardev")
+        );
+        assert!(!toml::to_string(&Vm::default())?.contains("tpm"));
+        Ok(())
+    }
 
     #[test]
     fn shared_memory_requires_a_regular_owned_file() -> Result<()> {
@@ -708,7 +820,7 @@ mod tests {
             aio: Aio::IoUring,
             ..Vm::default()
         };
-        let command = Launch::new("win", &paths, &vm, false, false)?.command()?;
+        let command = Launch::new("win", &paths, &vm, false, false)?.command(&Pci::host())?;
         let args: Vec<_> = command.get_args().map(|s| s.to_str().unwrap()).collect();
         for expected in [
             "q35,accel=kvm,vmport=off,memory-backend=mem,smm=on",
