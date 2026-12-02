@@ -6,7 +6,7 @@ use crate::{
 use anyhow::{Context, Result, bail, ensure};
 use std::{
     fs::{self, File, OpenOptions},
-    os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt},
+    os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     thread,
@@ -285,21 +285,38 @@ impl<'a> Launch<'a> {
 }
 
 fn prepare_shm(path: &Path, uid: u32, size: u64) -> Result<()> {
-    let file = OpenOptions::new()
+    let mut options = OpenOptions::new();
+    options
         .read(true)
         .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o660)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)
-        .with_context(|| format!("Tidak bisa membuka shared memory: {}", path.display()))?;
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    let (file, created) = match options.create_new(true).open(path) {
+        Ok(file) => Ok((file, true)),
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => options
+            .create_new(false)
+            .open(path)
+            .map(|file| (file, false)),
+        Err(err) => Err(err),
+    }
+    .with_context(|| format!("Tidak bisa membuka shared memory: {}", path.display()))?;
     let metadata = file.metadata()?;
     ensure!(
         metadata.is_file() && metadata.uid() == uid,
         "Shared memory harus berkas biasa milik pengguna GameBox: {}",
         path.display()
     );
+    if created {
+        file.set_permissions(fs::Permissions::from_mode(0o600))
+            .with_context(|| format!("Gagal menetapkan mode 0600 pada {}", path.display()))?;
+    } else {
+        ensure!(
+            metadata.mode() & 0o077 == 0,
+            "Shared memory tidak boleh dapat diakses grup atau pengguna lain: {}. \
+             Hentikan semua proses yang memakainya dan hapus berkas lama agar GameBox membuatnya dengan mode 0600.",
+            path.display()
+        );
+    }
     if metadata.len() < size {
         file.set_len(size)
             .with_context(|| format!("Gagal memperbesar shared memory: {}", path.display()))?;
@@ -572,7 +589,7 @@ mod tests {
         let path = dir.path().join("shm");
         let uid = unsafe { libc::geteuid() };
         prepare_shm(&path, uid, 32)?;
-        assert_eq!(fs::metadata(&path)?.mode() & 0o117, 0);
+        assert_eq!(fs::metadata(&path)?.mode() & 0o777, 0o600);
         let foreign_uid = uid.wrapping_add(1);
         assert!(
             prepare_shm(&path, foreign_uid, 64)
@@ -593,11 +610,31 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("shm");
         let uid = unsafe { libc::geteuid() };
+        prepare_shm(&path, uid, 4)?;
         fs::write(&path, b"test")?;
         prepare_shm(&path, uid, 8)?;
         assert_eq!(fs::read(&path)?, b"test\0\0\0\0");
         prepare_shm(&path, uid, 4)?;
         assert_eq!(fs::metadata(&path)?.len(), 8);
+        Ok(())
+    }
+
+    #[test]
+    fn shared_memory_refuses_existing_group_or_other_permissions() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("shm");
+        let uid = unsafe { libc::geteuid() };
+        prepare_shm(&path, uid, 4)?;
+        for mode in [0o640, 0o620, 0o604] {
+            fs::set_permissions(&path, fs::Permissions::from_mode(mode))?;
+            assert!(
+                prepare_shm(&path, uid, 8)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("grup atau pengguna lain")
+            );
+            assert_eq!(fs::metadata(&path)?.len(), 4);
+        }
         Ok(())
     }
 
