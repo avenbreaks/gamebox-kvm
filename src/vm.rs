@@ -9,6 +9,7 @@ use std::{
     os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
+    sync::mpsc,
     thread,
     time::{Duration, Instant},
 };
@@ -505,7 +506,16 @@ pub fn start(
     remove_socket(paths.dir.join(SOCKET))?;
     let tpm = if vm.tpm {
         remove_socket(paths.dir.join(TPM_SOCKET))?;
-        Some(spawn_tpm(paths)?)
+        let (tx, rx) = mpsc::channel::<Child>();
+        thread::Builder::new()
+            .name("gamebox-swtpm".into())
+            .spawn(move || {
+                if let Ok(mut child) = rx.recv() {
+                    let _ = child.wait();
+                }
+            })
+            .context("Gagal menyiapkan proses pemantau swtpm")?;
+        Some((tx, spawn_tpm(paths)?))
     } else {
         None
     };
@@ -530,13 +540,15 @@ pub fn start(
         }
         Ok(())
     })();
-    if let Err(err) = result {
-        if let Some(mut tpm) = tpm {
-            let _ = tpm.kill();
-            let _ = tpm.wait();
+    if let Some((reaper, mut child)) = tpm {
+        if result.is_err() {
+            let _ = child.kill();
+            let _ = child.wait();
+        } else if let Err(mpsc::SendError(mut child)) = reaper.send(child) {
+            let _ = child.wait();
         }
-        return Err(err);
     }
+    result?;
     println!(
         "VM {name} berjalan{}.",
         if tcg { " (TCG)" } else { " (KVM)" }
