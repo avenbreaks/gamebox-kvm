@@ -1,0 +1,555 @@
+use crate::{
+    config::{Aio, Paths, Vm, firmware, on_path},
+    host::kvm_open,
+    qmp::{Qmp, SOCKET},
+};
+use anyhow::{Context, Result, bail, ensure};
+use std::{
+    fs::{self, File},
+    os::unix::fs::FileTypeExt,
+    path::{Path, PathBuf},
+    process::{Child, Command, Stdio},
+    thread,
+    time::{Duration, Instant},
+};
+
+const QEMU: &str = "qemu-system-x86_64";
+const TPM_SOCKET: &str = "tpm.sock";
+const TPM_STATE: &str = "tpm-state";
+const TPM_LOG: &str = "swtpm.log";
+
+struct Launch<'a> {
+    name: &'a str,
+    paths: &'a Paths,
+    vm: &'a Vm,
+    code: PathBuf,
+    vars: PathBuf,
+    tcg: bool,
+    headless: bool,
+}
+
+impl<'a> Launch<'a> {
+    fn new(name: &'a str, paths: &'a Paths, vm: &'a Vm, tcg: bool, headless: bool) -> Result<Self> {
+        ensure!(
+            !tcg || vm.gpu.is_empty(),
+            "VFIO tidak didukung dengan --tcg"
+        );
+        let (code, vars) = vm
+            .firmware_code
+            .clone()
+            .zip(vm.firmware_vars.clone())
+            .or_else(|| firmware(vm.secure_boot))
+            .context(
+                "OVMF tidak ditemukan; instal OVMF atau isi firmware_code dan firmware_vars",
+            )?;
+        Ok(Self {
+            name,
+            paths,
+            vm,
+            code,
+            vars,
+            tcg,
+            headless,
+        })
+    }
+
+    fn command(&self) -> Result<Command> {
+        let Self {
+            name,
+            paths,
+            vm,
+            tcg,
+            headless,
+            ..
+        } = self;
+        let mut command = Command::new(QEMU);
+        let (accel, cpu) = if *tcg {
+            ("tcg", "max")
+        } else {
+            (
+                "kvm",
+                "host,kvm=off,hv-relaxed=on,hv-vapic=on,hv-spinlocks=0x1fff,hv-time=on,hv-vpindex=on,hv-runtime=on,hv-synic=on,hv-stimer=on,hv-tlbflush=on,hv-ipi=on",
+            )
+        };
+        let machine = format!(
+            "q35,accel={accel},vmport=off{}{}",
+            if vm.hugepages.is_some() {
+                ",memory-backend=mem"
+            } else {
+                ""
+            },
+            if vm.secure_boot { ",smm=on" } else { "" }
+        );
+        let memory = vm.memory_mib.to_string();
+        let smp = format!("cpus={},sockets=1,cores={},threads=1", vm.cores, vm.cores);
+        let qmp = format!("unix:{SOCKET},server=on,wait=off");
+        command.current_dir(&paths.dir).args([
+            "-name",
+            name,
+            "-machine",
+            &machine,
+            "-cpu",
+            cpu,
+            "-smp",
+            &smp,
+            "-m",
+            &memory,
+            "-daemonize",
+            "-qmp",
+            &qmp,
+        ]);
+        if !vm.pin_cpus.is_empty() {
+            command.arg("-S");
+        }
+        if vm.secure_boot {
+            command.args(["-global", "driver=cfi.pflash01,property=secure,value=on"]);
+        }
+        if *headless || !vm.gpu.is_empty() {
+            command.args(["-display", "none"]);
+        }
+        if !vm.gpu.is_empty() {
+            command.args(["-vga", "none"]);
+        }
+        if let Some(path) = &vm.hugepages {
+            command.args([
+                "-object",
+                &format!(
+                    "memory-backend-file,id=mem,size={}M,mem-path={},prealloc=on",
+                    vm.memory_mib,
+                    qemu_path(path)?
+                ),
+            ]);
+        }
+        command
+            .arg("-drive")
+            .arg(format!(
+                "if=pflash,unit=0,format=raw,readonly=on,file={}",
+                qemu_path(&self.code)?
+            ))
+            .arg("-drive")
+            .arg(format!(
+                "if=pflash,unit=1,format=raw,file={}",
+                qemu_path(&paths.vars())?
+            ))
+            .args(["-object", "iothread,id=io0", "-drive"])
+            .arg(format!(
+                "if=none,id=osdisk,file={},format=qcow2,cache=none,aio={}",
+                qemu_path(&paths.disk())?,
+                match vm.aio {
+                    Aio::Native => "native",
+                    Aio::IoUring => "io_uring",
+                }
+            ))
+            .args([
+                "-device",
+                "virtio-blk-pci,drive=osdisk,iothread=io0,bootindex=1",
+                "-netdev",
+                "user,id=net0",
+                "-device",
+                "virtio-net-pci,netdev=net0",
+                "-chardev",
+                &format!("socket,id=chrtpm,path={TPM_SOCKET}"),
+                "-tpmdev",
+                "emulator,id=tpm0,chardev=chrtpm",
+                "-device",
+                "tpm-tis,tpmdev=tpm0",
+            ]);
+        for (id, iso, bus, boot) in [
+            ("windows", &vm.windows_iso, "ide.0", ",bootindex=2"),
+            ("virtio", &vm.virtio_iso, "ide.1", ""),
+        ] {
+            if let Some(iso) = iso {
+                command.args([
+                    "-drive",
+                    &format!(
+                        "if=none,id={id},format=raw,media=cdrom,file={}",
+                        qemu_path(iso)?
+                    ),
+                    "-device",
+                    &format!("ide-cd,drive={id},bus={bus}{boot}"),
+                ]);
+            }
+        }
+        for bdf in &vm.gpu {
+            command.args(["-device", &format!("vfio-pci,host={bdf}")]);
+        }
+        if let Some(lg) = &vm.looking_glass {
+            command.args([
+                "-object",
+                &format!(
+                    "memory-backend-file,id=lg,mem-path={},size={}M,share=on",
+                    qemu_path(&lg.path)?,
+                    lg.size_mib()?
+                ),
+                "-device",
+                "ivshmem-plain,memdev=lg",
+            ]);
+        }
+        for (id, path, options) in [
+            (
+                "keyboard",
+                &vm.keyboard,
+                ",grab_all=on,repeat=on,grab-toggle=ctrl-ctrl",
+            ),
+            ("mouse", &vm.mouse, ""),
+        ] {
+            if let Some(path) = path {
+                command.args([
+                    "-object",
+                    &format!("input-linux,id={id},evdev={}{options}", qemu_path(path)?),
+                ]);
+            }
+        }
+        Ok(command)
+    }
+
+    fn prepare(&self) -> Result<()> {
+        for path in [&self.code, &self.vars, &self.paths.disk()]
+            .into_iter()
+            .chain(
+                [&self.vm.windows_iso, &self.vm.virtio_iso]
+                    .into_iter()
+                    .flatten(),
+            )
+        {
+            ensure!(path.is_file(), "Berkas tidak ditemukan: {}", path.display());
+        }
+        if !self.tcg {
+            kvm_open().context("KVM tidak dapat diakses; jalankan gamebox doctor")?;
+        }
+        ensure!(on_path(QEMU), "{QEMU} tidak ditemukan di PATH");
+        ensure!(on_path("swtpm"), "swtpm tidak ditemukan di PATH");
+        validate_host_cpus(&self.vm.pin_cpus)?;
+        if let Some(lg) = &self.vm.looking_glass {
+            if lg.path.starts_with("/dev/shm") {
+                match fs::symlink_metadata(&lg.path) {
+                    Ok(m) => ensure!(
+                        m.is_file(),
+                        "Path shared memory bukan berkas biasa: {}",
+                        lg.path.display()
+                    ),
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => (),
+                    Err(err) => return Err(err.into()),
+                }
+            } else {
+                ensure!(
+                    fs::metadata(&lg.path).is_ok_and(|m| m.file_type().is_char_device()),
+                    "Perangkat Looking Glass tidak ditemukan atau bukan perangkat karakter: {}",
+                    lg.path.display()
+                );
+            }
+        }
+        let vars = self.paths.vars();
+        if !vars.exists() {
+            let staging = self.paths.dir.join("OVMF_VARS.fd.new");
+            fs::copy(&self.vars, &staging).context("Gagal menyalin template OVMF VARS")?;
+            fs::rename(staging, vars)?;
+        }
+        Ok(())
+    }
+}
+
+fn qemu_path(path: &Path) -> Result<String> {
+    Ok(path
+        .to_str()
+        .context("QEMU membutuhkan path UTF-8")?
+        .replace(',', ",,"))
+}
+
+fn shell_quote(word: &str) -> String {
+    if !word.is_empty()
+        && word
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_./:=,+-".contains(&b))
+    {
+        word.into()
+    } else {
+        format!("'{}'", word.replace('\'', "'\\''"))
+    }
+}
+
+fn validate_host_cpus(cpus: &[usize]) -> Result<()> {
+    if cpus.is_empty() {
+        return Ok(());
+    }
+    let mut available = unsafe { std::mem::zeroed::<libc::cpu_set_t>() };
+    let err = unsafe { libc::sched_getaffinity(0, size_of::<libc::cpu_set_t>(), &mut available) };
+    if err != 0 {
+        return Err(std::io::Error::last_os_error())
+            .context("Gagal membaca daftar CPU host yang tersedia");
+    }
+    for &cpu in cpus {
+        ensure!(
+            cpu < libc::CPU_SETSIZE as usize && unsafe { libc::CPU_ISSET(cpu, &available) },
+            "CPU host {cpu} tidak tersedia untuk proses gamebox"
+        );
+    }
+    Ok(())
+}
+
+fn pin(qmp: &mut Qmp, cpus: &[usize]) -> Result<()> {
+    let threads = qmp.execute("query-cpus-fast")?;
+    let threads = threads.as_array().context("Daftar vCPU QMP tidak valid")?;
+    ensure!(
+        threads.len() == cpus.len(),
+        "Jumlah vCPU QMP tidak cocok dengan pin_cpus"
+    );
+    let mut seen = vec![false; cpus.len()];
+    for thread in threads {
+        let index = thread["cpu-index"]
+            .as_u64()
+            .and_then(|i| usize::try_from(i).ok())
+            .filter(|&i| i < cpus.len())
+            .context("Indeks vCPU QMP tidak valid")?;
+        ensure!(!seen[index], "Indeks vCPU QMP duplikat");
+        seen[index] = true;
+        let tid = thread["thread-id"]
+            .as_i64()
+            .and_then(|id| libc::pid_t::try_from(id).ok())
+            .filter(|&id| id > 0)
+            .context("Thread ID vCPU QMP tidak valid")?;
+        let cpu = cpus[index];
+        let mut set = unsafe { std::mem::zeroed::<libc::cpu_set_t>() };
+        unsafe { libc::CPU_SET(cpu, &mut set) };
+        if unsafe { libc::sched_setaffinity(tid, size_of::<libc::cpu_set_t>(), &set) } != 0 {
+            return Err(std::io::Error::last_os_error())
+                .with_context(|| format!("Gagal pin vCPU {index} ke CPU host {cpu}"));
+        }
+    }
+    qmp.execute("cont")?;
+    Ok(())
+}
+
+fn spawn_tpm(paths: &Paths) -> Result<Child> {
+    fs::create_dir_all(paths.dir.join(TPM_STATE))?;
+    let mut child = Command::new("swtpm")
+        .current_dir(&paths.dir)
+        .args([
+            "socket",
+            "--tpm2",
+            "--terminate",
+            "--tpmstate",
+            &format!("dir={TPM_STATE},mode=0600"),
+            "--ctrl",
+            &format!("type=unixio,path={TPM_SOCKET},mode=0600"),
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(File::create(paths.dir.join(TPM_LOG))?)
+        .spawn()
+        .context("Gagal menjalankan swtpm")?;
+    let result = (|| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if let Some(status) = child.try_wait()? {
+                bail!(
+                    "swtpm berhenti ({status}); lihat {}",
+                    paths.dir.join(TPM_LOG).display()
+                );
+            }
+            if fs::metadata(paths.dir.join(TPM_SOCKET)).is_ok_and(|m| m.file_type().is_socket()) {
+                return Ok(());
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        bail!(
+            "Soket swtpm belum siap; lihat {}",
+            paths.dir.join(TPM_LOG).display()
+        )
+    })();
+    if let Err(err) = result {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(err);
+    }
+    Ok(child)
+}
+
+fn remove_socket(path: PathBuf) -> Result<()> {
+    match fs::symlink_metadata(&path) {
+        Ok(m) => {
+            ensure!(
+                m.file_type().is_socket(),
+                "Berkas runtime bukan soket: {}",
+                path.display()
+            );
+            fs::remove_file(path)?;
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => (),
+        Err(err) => return Err(err.into()),
+    }
+    Ok(())
+}
+
+pub fn start(name: &str, paths: &Paths, dry_run: bool, tcg: bool, headless: bool) -> Result<()> {
+    let vm = paths.load()?;
+    let launch = Launch::new(name, paths, &vm, tcg, headless)?;
+    let mut command = launch.command()?;
+    if dry_run {
+        let args = command
+            .get_args()
+            .map(|arg| shell_quote(&arg.to_string_lossy()))
+            .collect::<Vec<_>>()
+            .join(" ");
+        println!(
+            "cd {} && {QEMU} {args}",
+            shell_quote(&paths.dir.to_string_lossy())
+        );
+        return Ok(());
+    }
+    let _lock = paths.lock()?;
+    ensure!(Qmp::connect(&paths.dir)?.is_none(), "VM sudah berjalan");
+    launch.prepare()?;
+    remove_socket(paths.dir.join(SOCKET))?;
+    remove_socket(paths.dir.join(TPM_SOCKET))?;
+    let mut tpm = spawn_tpm(paths)?;
+    let result = (|| {
+        let output = command
+            .stdin(Stdio::null())
+            .output()
+            .context("Gagal menjalankan QEMU")?;
+        ensure!(
+            output.status.success(),
+            "QEMU gagal ({}): {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+        let mut qmp =
+            Qmp::connect(&paths.dir)?.context("QEMU tidak menyediakan QMP setelah start")?;
+        if !vm.pin_cpus.is_empty()
+            && let Err(err) = pin(&mut qmp, &vm.pin_cpus)
+        {
+            let _ = qmp.execute("quit");
+            return Err(err);
+        }
+        Ok(())
+    })();
+    if let Err(err) = result {
+        let _ = tpm.kill();
+        let _ = tpm.wait();
+        return Err(err);
+    }
+    println!(
+        "VM {name} berjalan{}.",
+        if tcg { " (TCG)" } else { " (KVM)" }
+    );
+    Ok(())
+}
+
+pub fn status(paths: &Paths) -> Result<()> {
+    let _lock = paths.lock()?;
+    if let Some(mut qmp) = Qmp::connect(&paths.dir)? {
+        let state = qmp.execute("query-status")?;
+        println!(
+            "{}",
+            state["status"].as_str().context("Status QMP tidak valid")?
+        );
+    } else {
+        println!("stopped");
+    }
+    Ok(())
+}
+
+pub fn stop(paths: &Paths, force: bool) -> Result<()> {
+    let _lock = paths.lock()?;
+    if let Some(mut qmp) = Qmp::connect(&paths.dir)? {
+        if force {
+            qmp.execute("quit")?;
+            println!("Perintah penghentian paksa dikirim.");
+        } else {
+            qmp.execute("system_powerdown")?;
+            println!("Permintaan mati ACPI dikirim; periksa gamebox status.");
+        }
+    } else {
+        println!("VM tidak berjalan.");
+    }
+    Ok(())
+}
+
+pub fn delete(paths: &Paths) -> Result<()> {
+    let _lock = paths.lock()?;
+    ensure!(
+        Qmp::connect(&paths.dir)?.is_none(),
+        "Matikan VM sebelum menghapusnya"
+    );
+    fs::remove_dir_all(&paths.dir)?;
+    Ok(())
+}
+
+pub fn view(paths: &Paths) -> Result<()> {
+    let vm = paths.load()?;
+    let lg = vm
+        .looking_glass
+        .context("Tambahkan [looking_glass] di vm.toml")?;
+    ensure!(
+        Qmp::connect(&paths.dir)?.is_some(),
+        "Jalankan VM sebelum membuka Looking Glass"
+    );
+    let status = Command::new("looking-glass-client")
+        .arg("spice:enable=no")
+        .arg("-f")
+        .arg(lg.path)
+        .status()
+        .context("Gagal menjalankan looking-glass-client; instal Looking Glass Client")?;
+    ensure!(status.success(), "Looking Glass Client gagal: {status}");
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::LookingGlass;
+
+    #[test]
+    fn builds_kvm_command_with_optional_devices() -> Result<()> {
+        let paths = Paths {
+            dir: "/tmp/vm,files".into(),
+        };
+        let vm = Vm {
+            firmware_code: Some("/tmp/fw/code.fd".into()),
+            firmware_vars: Some("/tmp/fw/vars.fd".into()),
+            secure_boot: true,
+            windows_iso: Some("/tmp/a,b.iso".into()),
+            gpu: vec!["0000:01:00.0".into(), "0000:01:00.1".into()],
+            looking_glass: Some(LookingGlass {
+                width: 1920,
+                height: 1080,
+                hdr: false,
+                path: "/dev/kvmfr0".into(),
+            }),
+            keyboard: Some("/dev/input/by-id/my-keyboard".into()),
+            mouse: Some("/dev/input/by-id/my-mouse".into()),
+            hugepages: Some("/dev/hugepages".into()),
+            pin_cpus: vec![0, 2, 4, 6],
+            aio: Aio::IoUring,
+            ..Vm::default()
+        };
+        let command = Launch::new("win", &paths, &vm, false, false)?.command()?;
+        let args: Vec<_> = command.get_args().map(|s| s.to_str().unwrap()).collect();
+        for expected in [
+            "q35,accel=kvm,vmport=off,memory-backend=mem,smm=on",
+            "driver=cfi.pflash01,property=secure,value=on",
+            "if=pflash,unit=1,format=raw,file=/tmp/vm,,files/OVMF_VARS.fd",
+            "if=none,id=osdisk,file=/tmp/vm,,files/disk.qcow2,format=qcow2,cache=none,aio=io_uring",
+            "tpm-tis,tpmdev=tpm0",
+            "if=none,id=windows,format=raw,media=cdrom,file=/tmp/a,,b.iso",
+            "vfio-pci,host=0000:01:00.0",
+            "vfio-pci,host=0000:01:00.1",
+            "memory-backend-file,id=lg,mem-path=/dev/kvmfr0,size=32M,share=on",
+            "input-linux,id=keyboard,evdev=/dev/input/by-id/my-keyboard,grab_all=on,repeat=on,grab-toggle=ctrl-ctrl",
+            "input-linux,id=mouse,evdev=/dev/input/by-id/my-mouse",
+            "-S",
+        ] {
+            assert!(args.contains(&expected), "missing {expected}");
+        }
+        assert!(args.iter().any(|arg| arg.starts_with("host,kvm=off,hv-")));
+        assert!(Launch::new("win", &paths, &vm, true, false).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn dry_run_words_quote_shell_metacharacters() {
+        assert_eq!(shell_quote("no,spaces"), "no,spaces");
+        assert_eq!(shell_quote("one two's"), "'one two'\\''s'");
+    }
+}
