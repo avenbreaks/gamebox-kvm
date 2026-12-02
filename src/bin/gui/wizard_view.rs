@@ -409,7 +409,8 @@ fn media_row(ui: &mut Ui, title_text: &str, hint: &str, value: &mut String) -> b
     ui.horizontal(|ui| {
         ui.add_sized(
             [440.0, 34.0],
-            egui::TextEdit::singleline(value).hint_text("/home/anda/Unduhan/installer.iso"),
+            egui::TextEdit::singleline(value)
+                .hint_text(RichText::new("/home/anda/Unduhan/installer.iso").color(MUTED)),
         );
         ui.button("Pilih ISO…").clicked()
     })
