@@ -5,8 +5,8 @@ use crate::{
 };
 use anyhow::{Context, Result, bail, ensure};
 use std::{
-    fs::{self, File},
-    os::unix::fs::FileTypeExt,
+    fs::{self, File, OpenOptions},
+    os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     thread,
@@ -222,15 +222,7 @@ impl<'a> Launch<'a> {
         validate_host_cpus(&self.vm.pin_cpus)?;
         if let Some(lg) = &self.vm.looking_glass {
             if lg.path.starts_with("/dev/shm") {
-                match fs::symlink_metadata(&lg.path) {
-                    Ok(m) => ensure!(
-                        m.is_file(),
-                        "Path shared memory bukan berkas biasa: {}",
-                        lg.path.display()
-                    ),
-                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => (),
-                    Err(err) => return Err(err.into()),
-                }
+                open_shm(&lg.path, unsafe { libc::geteuid() })?;
             } else {
                 ensure!(
                     fs::metadata(&lg.path).is_ok_and(|m| m.file_type().is_char_device()),
@@ -247,6 +239,25 @@ impl<'a> Launch<'a> {
         }
         Ok(())
     }
+}
+
+fn open_shm(path: &Path, uid: u32) -> Result<File> {
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o660)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .with_context(|| format!("Tidak bisa membuka shared memory: {}", path.display()))?;
+    let metadata = file.metadata()?;
+    ensure!(
+        metadata.is_file() && metadata.uid() == uid,
+        "Shared memory harus berkas biasa milik pengguna GameBox: {}",
+        path.display()
+    );
+    Ok(file)
 }
 
 fn qemu_path(path: &Path) -> Result<String> {
@@ -499,6 +510,28 @@ pub fn view(paths: &Paths) -> Result<()> {
 mod tests {
     use super::*;
     use crate::config::LookingGlass;
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn shared_memory_requires_a_regular_owned_file() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("shm");
+        let uid = unsafe { libc::geteuid() };
+        let file = open_shm(&path, uid)?;
+        assert_eq!(file.metadata()?.mode() & 0o117, 0);
+        let foreign_uid = uid.wrapping_add(1);
+        assert!(
+            open_shm(&path, foreign_uid)
+                .unwrap_err()
+                .to_string()
+                .contains("milik pengguna GameBox")
+        );
+        let link = dir.path().join("link");
+        symlink(&path, &link)?;
+        assert!(open_shm(&link, uid).is_err());
+        assert!(open_shm(dir.path(), uid).is_err());
+        Ok(())
+    }
 
     #[test]
     fn builds_kvm_command_with_optional_devices() -> Result<()> {
