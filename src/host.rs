@@ -173,7 +173,13 @@ fn check(checks: &mut Vec<HostCheck>, ok: bool, tier: CheckLevel, label: &str, h
     });
 }
 
-struct Pci<'a>(&'a Path);
+pub(crate) struct Pci<'a>(pub(crate) &'a Path);
+
+impl Pci<'static> {
+    pub(crate) fn host() -> Self {
+        Self(Path::new("/sys/bus/pci"))
+    }
+}
 
 impl Pci<'_> {
     fn device(&self, bdf: &str) -> PathBuf {
@@ -186,6 +192,12 @@ impl Pci<'_> {
             class.trim().trim_start_matches("0x"),
             16,
         )?)
+    }
+
+    pub(crate) fn has_display_device(&self, devices: &[String]) -> bool {
+        devices
+            .iter()
+            .any(|bdf| valid_bdf(bdf) && self.class(bdf).is_ok_and(gpu_function))
     }
 
     fn driver(&self, bdf: &str) -> Result<Option<String>> {
@@ -258,10 +270,11 @@ pub struct GpuDevice {
     pub group: String,
     pub isolation: String,
     pub isolated: bool,
+    pub display: bool,
 }
 
 pub fn gpu_inventory() -> Result<Vec<GpuDevice>> {
-    let pci = Pci(Path::new("/sys/bus/pci"));
+    let pci = Pci::host();
     let mut devices = Vec::new();
     for entry in fs::read_dir(pci.0.join("devices"))? {
         let bdf = entry?.file_name().to_string_lossy().into_owned();
@@ -311,6 +324,7 @@ pub fn gpu_inventory() -> Result<Vec<GpuDevice>> {
                 group,
                 isolation,
                 isolated,
+                display: gpu_function(*class),
             });
         }
     }
@@ -323,7 +337,7 @@ pub fn gpu_change(bdf: &str, bind: bool) -> Result<()> {
         unsafe { libc::geteuid() } == 0,
         "Perintah ini memerlukan root (sudo)"
     );
-    let pci = Pci(Path::new("/sys/bus/pci"));
+    let pci = Pci::host();
     let class = pci
         .class(bdf)
         .with_context(|| format!("Perangkat PCI tidak ditemukan: {bdf}"))?;

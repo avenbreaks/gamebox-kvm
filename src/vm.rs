@@ -1,6 +1,6 @@
 use crate::{
     config::{Aio, Paths, Vm, firmware, on_path},
-    host::kvm_open,
+    host::{Pci, kvm_open},
     qmp::{Qmp, SOCKET},
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -70,7 +70,7 @@ impl<'a> Launch<'a> {
         })
     }
 
-    fn command(&self) -> Result<Command> {
+    fn command(&self, pci: &Pci<'_>) -> Result<Command> {
         let Self {
             name,
             paths,
@@ -121,10 +121,11 @@ impl<'a> Launch<'a> {
         if vm.secure_boot {
             command.args(["-global", "driver=cfi.pflash01,property=secure,value=on"]);
         }
-        if *headless || !vm.gpu.is_empty() {
+        let display_passthrough = pci.has_display_device(&vm.gpu);
+        if *headless || display_passthrough {
             command.args(["-display", "none"]);
         }
-        if !vm.gpu.is_empty() {
+        if display_passthrough {
             command.args(["-vga", "none"]);
         }
         if let Some(path) = &vm.hugepages {
@@ -487,7 +488,7 @@ pub fn start(
 ) -> Result<()> {
     let vm = paths.load()?;
     let launch = Launch::new(name, paths, &vm, tcg, headless)?;
-    let mut command = launch.command()?;
+    let mut command = launch.command(&Pci::host())?;
     if dry_run {
         let args = command
             .get_args()
@@ -637,6 +638,43 @@ mod tests {
     use std::os::unix::fs::symlink;
 
     #[test]
+    fn disables_virtual_video_only_for_display_passthrough() -> Result<()> {
+        let sysfs = tempfile::tempdir()?;
+        let pci = Pci(sysfs.path());
+        let paths = Paths {
+            dir: "/tmp/vm".into(),
+        };
+        let display = "0000:01:00.0";
+        let audio = "0000:01:00.1";
+        for (bdf, class) in [(display, "0x030200\n"), (audio, "0x040300\n")] {
+            let device = sysfs.path().join("devices").join(bdf);
+            fs::create_dir_all(&device)?;
+            fs::write(device.join("class"), class)?;
+        }
+        for (devices, headless, no_display, no_vga) in [
+            (vec![audio], false, false, false),
+            (vec![audio], true, true, false),
+            (vec![audio, display], false, true, true),
+            (vec!["0000:02:00.0"], false, false, false),
+        ] {
+            let vm = Vm {
+                gpu: devices.into_iter().map(String::from).collect(),
+                firmware_code: Some("/tmp/code.fd".into()),
+                firmware_vars: Some("/tmp/vars.fd".into()),
+                ..Vm::default()
+            };
+            let command = Launch::new("win", &paths, &vm, false, headless)?.command(&pci)?;
+            let args: Vec<_> = command.get_args().collect();
+            assert_eq!(
+                args.windows(2).any(|args| args == ["-display", "none"]),
+                no_display
+            );
+            assert_eq!(args.windows(2).any(|args| args == ["-vga", "none"]), no_vga);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn disables_tpm_when_requested() -> Result<()> {
         let paths = Paths {
             dir: "/tmp/vm".into(),
@@ -647,7 +685,7 @@ mod tests {
             firmware_vars: Some("/tmp/vars.fd".into()),
             ..Vm::default()
         };
-        let command = Launch::new("win", &paths, &vm, false, true)?.command()?;
+        let command = Launch::new("win", &paths, &vm, false, true)?.command(&Pci::host())?;
         assert!(
             !command
                 .get_args()
@@ -782,7 +820,7 @@ mod tests {
             aio: Aio::IoUring,
             ..Vm::default()
         };
-        let command = Launch::new("win", &paths, &vm, false, false)?.command()?;
+        let command = Launch::new("win", &paths, &vm, false, false)?.command(&Pci::host())?;
         let args: Vec<_> = command.get_args().map(|s| s.to_str().unwrap()).collect();
         for expected in [
             "q35,accel=kvm,vmport=off,memory-backend=mem,smm=on",

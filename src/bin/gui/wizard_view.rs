@@ -274,7 +274,7 @@ fn step_body(ui: &mut Ui, wizard: &mut Wizard) -> Option<Intent> {
         3 => {
             frame(BG, 12).show(ui, |ui| {
                 title(ui, "Tampilan virtual QEMU", 15.0);
-                label(ui, "Lewati langkah ini untuk instalasi pertama atau jika Anda belum menyiapkan VFIO.", 13.0, MUTED);
+                label(ui, "Tampilan QEMU tetap aktif kecuali Anda memilih perangkat grafis. Untuk instalasi pertama, lewati passthrough GPU.", 13.0, MUTED);
             });
             match &wizard.devices {
                 Some(Ok(devices)) if devices.is_empty() => label(
@@ -309,6 +309,14 @@ fn step_body(ui: &mut Ui, wizard: &mut Wizard) -> Option<Intent> {
                             label(
                                 ui,
                                 "Ikat perangkat ke vfio-pci sebelum menjalankan VM.",
+                                13.0,
+                                ORANGE,
+                            );
+                        }
+                        if selected && device.display {
+                            label(
+                                ui,
+                                "Perangkat grafis ini menonaktifkan tampilan virtual QEMU.",
                                 13.0,
                                 ORANGE,
                             );
@@ -366,13 +374,22 @@ fn step_body(ui: &mut Ui, wizard: &mut Wizard) -> Option<Intent> {
                             vm.cores, vm.memory_mib, vm.disk_gib
                         ),
                     );
+                    let display_passthrough = wizard.devices.as_ref().is_some_and(|devices| {
+                        devices.as_ref().is_ok_and(|devices| {
+                            devices
+                                .iter()
+                                .any(|device| device.display && vm.gpu.contains(&device.bdf))
+                        })
+                    });
                     row(
                         ui,
                         "Tampilan / GPU",
-                        if vm.gpu.is_empty() {
+                        if display_passthrough {
+                            vm.gpu.join(", ")
+                        } else if vm.gpu.is_empty() {
                             "Tampilan virtual QEMU".into()
                         } else {
-                            vm.gpu.join(", ")
+                            format!("Tampilan virtual QEMU · {}", vm.gpu.join(", "))
                         },
                     );
                     row(
