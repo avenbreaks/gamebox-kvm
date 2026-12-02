@@ -49,6 +49,9 @@ enum Action {
         /// Jangan buka jendela tampilan QEMU
         #[arg(long)]
         headless: bool,
+        /// Ganti NVRAM UEFI sebelum start; dapat memicu pemulihan BitLocker
+        #[arg(long, conflicts_with = "dry_run")]
+        reset_nvram: bool,
     },
     /// Minta Windows mati melalui ACPI
     Stop {
@@ -146,8 +149,16 @@ fn run(cli: Cli) -> Result<()> {
                     dry_run,
                     tcg,
                     headless,
+                    reset_nvram,
                 } => {
-                    vm::start(&name, &store.paths(&name)?, dry_run, tcg, headless)?;
+                    vm::start(
+                        &name,
+                        &store.paths(&name)?,
+                        dry_run,
+                        tcg,
+                        headless,
+                        reset_nvram,
+                    )?;
                 }
                 Action::Stop { name, force } => vm::stop(&store.paths(&name)?, force)?,
                 Action::Status { name } => vm::status(&store.paths(&name)?)?,

@@ -42,6 +42,8 @@ gamebox status win11         # tunggu sampai stopped
 
 `start --headless` tidak membuka jendela QEMU. `start --tcg` memakai emulasi CPU untuk uji tanpa KVM, bukan untuk gaming atau VFIO. `--dry-run` hanya mencetak perintah QEMU; perintah itu belum menyiapkan VARS, swtpm, atau pinning yang dilakukan GameBox.
 
+GameBox mencatat pasangan template OVMF dan status Secure Boot yang dipakai saat membuat NVRAM. Jika template atau `secure_boot` berubah, atau NVRAM lama tidak memiliki catatan asal, GameBox menolak start tanpa mengubah NVRAM. Untuk membuat ulang NVRAM, cadangkan `OVMF_VARS.fd` dan simpan kunci pemulihan BitLocker, lalu jalankan `gamebox start win11 --reset-nvram`. Ini mengganti pengaturan UEFI, bukan disk atau status TPM.
+
 ## GPU passthrough (VFIO)
 
 1. Gunakan iGPU atau kartu terpisah untuk tampilan Linux. Aktifkan **VT-d** (Intel) atau **AMD-Vi/IOMMU** (AMD) di firmware. Pada Intel, tambahkan `intel_iommu=on` ke parameter boot jika diperlukan. Pada AMD, kernel biasanya mengaktifkan IOMMU saat firmware menyediakannya. `iommu=pt` opsional untuk perangkat host. Terapkan perubahan melalui bootloader distro, restart, lalu periksa `gamebox doctor`.

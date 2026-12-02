@@ -203,7 +203,7 @@ impl<'a> Launch<'a> {
         Ok(command)
     }
 
-    fn prepare(&self) -> Result<()> {
+    fn prepare(&self, reset_nvram: bool) -> Result<()> {
         for path in [&self.code, &self.vars, &self.paths.disk()]
             .into_iter()
             .chain(
@@ -235,12 +235,51 @@ impl<'a> Launch<'a> {
                 );
             }
         }
-        let vars = self.paths.vars();
-        if !vars.exists() {
-            let staging = self.paths.dir.join("OVMF_VARS.fd.new");
-            fs::copy(&self.vars, &staging).context("Gagal menyalin template OVMF VARS")?;
-            fs::rename(staging, vars)?;
+        self.prepare_nvram(reset_nvram)?;
+        Ok(())
+    }
+
+    fn prepare_nvram(&self, reset: bool) -> Result<()> {
+        #[derive(serde::Serialize)]
+        struct Source<'a> {
+            code: &'a Path,
+            template: &'a Path,
+            secure_boot: bool,
         }
+
+        let source = toml::to_string(&Source {
+            code: &self.code,
+            template: &self.vars,
+            secure_boot: self.vm.secure_boot,
+        })?;
+        let vars = self.paths.vars();
+        let marker = self.paths.dir.join("OVMF_VARS.source.toml");
+        if vars.try_exists()? && !reset {
+            let matches = match fs::read(&marker) {
+                Ok(previous) => previous == source.as_bytes(),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+                Err(err) => return Err(err).context("Gagal membaca asal NVRAM OVMF"),
+            };
+            ensure!(
+                matches,
+                "Asal NVRAM OVMF tidak diketahui atau tidak cocok dengan konfigurasi firmware. \
+                 Pulihkan konfigurasi sebelumnya atau cadangkan NVRAM dan jalankan gamebox start {} --reset-nvram.",
+                self.name
+            );
+            return Ok(());
+        }
+
+        let staged_vars = self.paths.dir.join("OVMF_VARS.fd.new");
+        let staged_marker = self.paths.dir.join("OVMF_VARS.source.toml.new");
+        fs::copy(&self.vars, &staged_vars).context("Gagal menyalin template OVMF VARS")?;
+        fs::write(&staged_marker, source).context("Gagal menyiapkan catatan asal NVRAM")?;
+        match fs::remove_file(&marker) {
+            Ok(()) => (),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => (),
+            Err(err) => return Err(err).context("Gagal menghapus catatan asal NVRAM lama"),
+        }
+        fs::rename(staged_vars, vars).context("Gagal memasang NVRAM OVMF")?;
+        fs::rename(staged_marker, marker).context("Gagal mencatat asal NVRAM OVMF")?;
         Ok(())
     }
 }
@@ -400,7 +439,14 @@ fn remove_socket(path: PathBuf) -> Result<()> {
     Ok(())
 }
 
-pub fn start(name: &str, paths: &Paths, dry_run: bool, tcg: bool, headless: bool) -> Result<()> {
+pub fn start(
+    name: &str,
+    paths: &Paths,
+    dry_run: bool,
+    tcg: bool,
+    headless: bool,
+    reset_nvram: bool,
+) -> Result<()> {
     let vm = paths.load()?;
     let launch = Launch::new(name, paths, &vm, tcg, headless)?;
     let mut command = launch.command()?;
@@ -418,7 +464,7 @@ pub fn start(name: &str, paths: &Paths, dry_run: bool, tcg: bool, headless: bool
     }
     let _lock = paths.lock()?;
     ensure!(Qmp::connect(&paths.dir)?.is_none(), "VM sudah berjalan");
-    launch.prepare()?;
+    launch.prepare(reset_nvram)?;
     remove_socket(paths.dir.join(SOCKET))?;
     remove_socket(paths.dir.join(TPM_SOCKET))?;
     let mut tpm = spawn_tpm(paths)?;
@@ -552,6 +598,52 @@ mod tests {
         assert_eq!(fs::read(&path)?, b"test\0\0\0\0");
         prepare_shm(&path, uid, 4)?;
         assert_eq!(fs::metadata(&path)?.len(), 8);
+        Ok(())
+    }
+
+    #[test]
+    fn nvram_is_preserved_until_template_reset_is_explicit() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let paths = Paths {
+            dir: dir.path().into(),
+        };
+        let original_template = dir.path().join("original.fd");
+        let new_template = dir.path().join("new.fd");
+        fs::write(&original_template, b"original template")?;
+        fs::write(&new_template, b"new template")?;
+        let vm = Vm {
+            firmware_code: Some(dir.path().join("code.fd")),
+            firmware_vars: Some(original_template),
+            ..Vm::default()
+        };
+        let launch = Launch::new("win", &paths, &vm, false, false)?;
+
+        fs::write(paths.vars(), b"legacy state")?;
+        assert!(launch.prepare_nvram(false).is_err());
+        assert_eq!(fs::read(paths.vars())?, b"legacy state");
+        fs::remove_file(paths.vars())?;
+        launch.prepare_nvram(false)?;
+        assert_eq!(fs::read(paths.vars())?, b"original template");
+        fs::write(paths.vars(), b"guest state")?;
+        launch.prepare_nvram(false)?;
+
+        let secure_vm = Vm {
+            secure_boot: true,
+            ..vm
+        };
+        let secure_launch = Launch::new("win", &paths, &secure_vm, false, false)?;
+        assert!(secure_launch.prepare_nvram(false).is_err());
+        let new_vm = Vm {
+            firmware_vars: Some(new_template),
+            ..secure_vm
+        };
+        let new_launch = Launch::new("win", &paths, &new_vm, false, false)?;
+        let error = new_launch.prepare_nvram(false).unwrap_err().to_string();
+        assert!(error.contains("gamebox start win --reset-nvram"));
+        assert_eq!(fs::read(paths.vars())?, b"guest state");
+        new_launch.prepare_nvram(true)?;
+        assert_eq!(fs::read(paths.vars())?, b"new template");
+        new_launch.prepare_nvram(false)?;
         Ok(())
     }
 
