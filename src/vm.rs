@@ -18,6 +18,22 @@ const TPM_SOCKET: &str = "tpm.sock";
 const TPM_STATE: &str = "tpm-state";
 const TPM_LOG: &str = "swtpm.log";
 
+#[derive(Debug)]
+pub struct NvramMismatch(String);
+
+impl std::fmt::Display for NvramMismatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "Asal NVRAM OVMF tidak diketahui atau tidak cocok dengan konfigurasi firmware. \
+             Pulihkan konfigurasi sebelumnya atau cadangkan NVRAM dan jalankan gamebox start {} --reset-nvram.",
+            self.0
+        )
+    }
+}
+
+impl std::error::Error for NvramMismatch {}
+
 struct Launch<'a> {
     name: &'a str,
     paths: &'a Paths,
@@ -147,6 +163,9 @@ impl<'a> Launch<'a> {
                 "user,id=net0",
                 "-device",
                 "virtio-net-pci,netdev=net0",
+            ]);
+        if vm.tpm {
+            command.args([
                 "-chardev",
                 &format!("socket,id=chrtpm,path={TPM_SOCKET}"),
                 "-tpmdev",
@@ -154,6 +173,7 @@ impl<'a> Launch<'a> {
                 "-device",
                 "tpm-tis,tpmdev=tpm0",
             ]);
+        }
         for (id, iso, bus, boot) in [
             ("windows", &vm.windows_iso, "ide.0", ",bootindex=2"),
             ("virtio", &vm.virtio_iso, "ide.1", ""),
@@ -218,7 +238,10 @@ impl<'a> Launch<'a> {
             kvm_open().context("KVM tidak dapat diakses; jalankan gamebox doctor")?;
         }
         ensure!(on_path(QEMU), "{QEMU} tidak ditemukan di PATH");
-        ensure!(on_path("swtpm"), "swtpm tidak ditemukan di PATH");
+        ensure!(
+            !self.vm.tpm || on_path("swtpm"),
+            "swtpm tidak ditemukan di PATH"
+        );
         validate_host_cpus(&self.vm.pin_cpus)?;
         if let Some(lg) = &self.vm.looking_glass {
             if lg.path.starts_with("/dev/shm") {
@@ -260,12 +283,9 @@ impl<'a> Launch<'a> {
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
                 Err(err) => return Err(err).context("Gagal membaca asal NVRAM OVMF"),
             };
-            ensure!(
-                matches,
-                "Asal NVRAM OVMF tidak diketahui atau tidak cocok dengan konfigurasi firmware. \
-                 Pulihkan konfigurasi sebelumnya atau cadangkan NVRAM dan jalankan gamebox start {} --reset-nvram.",
-                self.name
-            );
+            if !matches {
+                return Err(NvramMismatch(self.name.into()).into());
+            }
             return Ok(());
         }
 
@@ -483,8 +503,12 @@ pub fn start(
     ensure!(Qmp::connect(&paths.dir)?.is_none(), "VM sudah berjalan");
     launch.prepare(reset_nvram)?;
     remove_socket(paths.dir.join(SOCKET))?;
-    remove_socket(paths.dir.join(TPM_SOCKET))?;
-    let mut tpm = spawn_tpm(paths)?;
+    let tpm = if vm.tpm {
+        remove_socket(paths.dir.join(TPM_SOCKET))?;
+        Some(spawn_tpm(paths)?)
+    } else {
+        None
+    };
     let result = (|| {
         let output = command
             .stdin(Stdio::null())
@@ -507,8 +531,10 @@ pub fn start(
         Ok(())
     })();
     if let Err(err) = result {
-        let _ = tpm.kill();
-        let _ = tpm.wait();
+        if let Some(mut tpm) = tpm {
+            let _ = tpm.kill();
+            let _ = tpm.wait();
+        }
         return Err(err);
     }
     println!(
@@ -519,17 +545,32 @@ pub fn start(
 }
 
 pub fn status(paths: &Paths) -> Result<()> {
+    match state(paths)? {
+        State::Active(status) => println!("{status}"),
+        State::Stopped => println!("stopped"),
+    }
+    Ok(())
+}
+
+#[derive(Debug)]
+pub enum State {
+    Active(String),
+    Stopped,
+}
+
+pub fn state(paths: &Paths) -> Result<State> {
     let _lock = paths.lock()?;
     if let Some(mut qmp) = Qmp::connect(&paths.dir)? {
         let state = qmp.execute("query-status")?;
-        println!(
-            "{}",
-            state["status"].as_str().context("Status QMP tidak valid")?
-        );
+        Ok(State::Active(
+            state["status"]
+                .as_str()
+                .context("Status QMP tidak valid")?
+                .into(),
+        ))
     } else {
-        println!("stopped");
+        Ok(State::Stopped)
     }
-    Ok(())
 }
 
 pub fn stop(paths: &Paths, force: bool) -> Result<()> {
@@ -582,6 +623,27 @@ mod tests {
     use super::*;
     use crate::config::LookingGlass;
     use std::os::unix::fs::symlink;
+
+    #[test]
+    fn disables_tpm_when_requested() -> Result<()> {
+        let paths = Paths {
+            dir: "/tmp/vm".into(),
+        };
+        let vm = Vm {
+            tpm: false,
+            firmware_code: Some("/tmp/code.fd".into()),
+            firmware_vars: Some("/tmp/vars.fd".into()),
+            ..Vm::default()
+        };
+        let command = Launch::new("win", &paths, &vm, false, true)?.command()?;
+        assert!(
+            !command
+                .get_args()
+                .any(|arg| arg == "-tpmdev" || arg == "-chardev")
+        );
+        assert!(!toml::to_string(&Vm::default())?.contains("tpm"));
+        Ok(())
+    }
 
     #[test]
     fn shared_memory_requires_a_regular_owned_file() -> Result<()> {

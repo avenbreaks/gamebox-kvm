@@ -11,6 +11,49 @@ pub fn kvm_open() -> std::io::Result<fs::File> {
 }
 
 pub fn doctor() {
+    for check in doctor_checks() {
+        println!("{check}");
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum CheckLevel {
+    Pass,
+    Warn,
+    Fail,
+    Info,
+}
+
+impl CheckLevel {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Pass => "PASS",
+            Self::Warn => "WARN",
+            Self::Fail => "FAIL",
+            Self::Info => "INFO",
+        }
+    }
+}
+
+pub struct HostCheck {
+    pub level: CheckLevel,
+    pub label: String,
+    pub hint: Option<&'static str>,
+}
+
+impl std::fmt::Display for HostCheck {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "[{}] {}", self.level.label(), self.label)?;
+        if let Some(hint) = self.hint {
+            write!(f, " — {hint}")?;
+        }
+        Ok(())
+    }
+}
+
+pub fn doctor_checks() -> Vec<HostCheck> {
+    use CheckLevel::{Fail, Info, Pass, Warn};
+    let mut checks = Vec::new();
     let cpuinfo = fs::read_to_string("/proc/cpuinfo").unwrap_or_default();
     let flags = cpuinfo.lines().find_map(|line| {
         let (key, values) = line.split_once(':')?;
@@ -19,17 +62,24 @@ pub fn doctor() {
     let virtualization =
         flags.is_some_and(|s| s.split_whitespace().any(|f| f == "vmx" || f == "svm"));
     check(
+        &mut checks,
         virtualization,
-        "FAIL",
+        Fail,
         "Virtualisasi CPU (vmx/svm)",
         "Aktifkan Intel VT-x atau AMD SVM di BIOS/UEFI",
     );
-    match kvm_open() {
-        Ok(_) => println!("[PASS] /dev/kvm bisa dibuka"),
-        Err(err) => println!(
-            "[FAIL] /dev/kvm: {err} — muat modul KVM dan pastikan pengguna bisa mengakses grup kvm"
-        ),
-    }
+    checks.push(match kvm_open() {
+        Ok(_) => HostCheck {
+            level: Pass,
+            label: "/dev/kvm bisa dibuka".into(),
+            hint: None,
+        },
+        Err(err) => HostCheck {
+            level: Fail,
+            label: format!("/dev/kvm: {err}"),
+            hint: Some("muat modul KVM dan pastikan pengguna bisa mengakses grup kvm"),
+        },
+    });
     let cmdline = fs::read_to_string("/proc/cmdline").unwrap_or_default();
     let iommu_args: Vec<_> = cmdline
         .split_whitespace()
@@ -39,19 +89,22 @@ pub fn doctor() {
                 || arg.starts_with("iommu=")
         })
         .collect();
-    println!(
-        "[INFO] Parameter IOMMU: {}",
-        if iommu_args.is_empty() {
-            "(default kernel)".into()
-        } else {
-            iommu_args.join(" ")
-        }
-    );
+    let parameters = if iommu_args.is_empty() {
+        "(default kernel)".into()
+    } else {
+        iommu_args.join(" ")
+    };
+    checks.push(HostCheck {
+        level: Info,
+        label: format!("Parameter IOMMU: {parameters}"),
+        hint: None,
+    });
     let groups = fs::read_dir("/sys/kernel/iommu_groups")
         .is_ok_and(|mut entries| entries.any(|entry| entry.is_ok()));
     check(
+        &mut checks,
         groups,
-        "WARN",
+        Warn,
         "IOMMU memiliki grup",
         "Untuk passthrough, aktifkan VT-d/AMD-Vi dan periksa konfigurasi kernel",
     );
@@ -66,8 +119,9 @@ pub fn doctor() {
         ),
     ] {
         check(
+            &mut checks,
             Path::new("/sys/module").join(module).is_dir(),
-            "WARN",
+            Warn,
             module,
             hint,
         );
@@ -75,22 +129,23 @@ pub fn doctor() {
     for (tool, tier, hint) in [
         (
             "qemu-system-x86_64",
-            "FAIL",
+            Fail,
             "Instal QEMU x86 system emulator",
         ),
-        ("qemu-img", "FAIL", "Instal paket qemu-utils"),
-        ("swtpm", "FAIL", "Instal paket swtpm"),
+        ("qemu-img", Fail, "Instal paket qemu-utils"),
+        ("swtpm", Fail, "Instal paket swtpm"),
         (
             "looking-glass-client",
-            "WARN",
+            Warn,
             "Instal Looking Glass Client jika akan dipakai",
         ),
     ] {
-        check(on_path(tool), tier, tool, hint);
+        check(&mut checks, on_path(tool), tier, tool, hint);
     }
     check(
+        &mut checks,
         firmware(false).is_some(),
-        "WARN",
+        Warn,
         "Pasangan OVMF CODE/VARS",
         "Instal OVMF atau set firmware_code dan firmware_vars di vm.toml",
     );
@@ -101,19 +156,21 @@ pub fn doctor() {
         .and_then(|value| value.trim().parse::<u64>().ok())
         .unwrap_or(0);
     check(
+        &mut checks,
         hugepages > 0,
-        "WARN",
+        Warn,
         &format!("Hugepages disiapkan: {hugepages}"),
         "Opsional: sediakan hugepages dan mount hugetlbfs sebelum mengatur hugepages di vm.toml",
     );
+    checks
 }
 
-fn check(ok: bool, tier: &str, label: &str, hint: &str) {
-    if ok {
-        println!("[PASS] {label}");
-    } else {
-        println!("[{tier}] {label} — {hint}");
-    }
+fn check(checks: &mut Vec<HostCheck>, ok: bool, tier: CheckLevel, label: &str, hint: &'static str) {
+    checks.push(HostCheck {
+        level: if ok { CheckLevel::Pass } else { tier },
+        label: label.into(),
+        hint: (!ok).then_some(hint),
+    });
 }
 
 struct Pci<'a>(&'a Path);
@@ -176,6 +233,34 @@ fn slot(bdf: &str) -> &str {
 }
 
 pub fn gpu_list() -> Result<()> {
+    let devices = gpu_inventory()?;
+    if devices.is_empty() {
+        println!("Tidak ada GPU PCI yang terdeteksi.");
+    }
+    for GpuDevice {
+        bdf,
+        kind,
+        driver,
+        group,
+        isolation,
+        ..
+    } in devices
+    {
+        println!("{bdf} {kind} | driver={driver} | IOMMU={group} | {isolation}");
+    }
+    Ok(())
+}
+
+pub struct GpuDevice {
+    pub bdf: String,
+    pub kind: &'static str,
+    pub driver: String,
+    pub group: String,
+    pub isolation: String,
+    pub isolated: bool,
+}
+
+pub fn gpu_inventory() -> Result<Vec<GpuDevice>> {
     let pci = Pci(Path::new("/sys/bus/pci"));
     let mut devices = Vec::new();
     for entry in fs::read_dir(pci.0.join("devices"))? {
@@ -190,16 +275,14 @@ pub fn gpu_list() -> Result<()> {
         .iter()
         .filter(|(_, class)| gpu_function(*class))
         .collect();
-    if gpus.is_empty() {
-        println!("Tidak ada GPU PCI yang terdeteksi.");
-    }
+    let mut result = Vec::new();
     for (gpu, _) in gpus {
         let functions: Vec<_> = devices
             .iter()
             .filter(|(bdf, class)| bdf == gpu || (slot(bdf) == slot(gpu) && audio_function(*class)))
             .collect();
         for (bdf, class) in &functions {
-            let (group, isolation) = match pci.group(bdf) {
+            let (group, isolation, isolated) = match pci.group(bdf) {
                 Ok((group, endpoints)) => {
                     let others: Vec<_> = endpoints
                         .iter()
@@ -211,16 +294,27 @@ pub fn gpu_list() -> Result<()> {
                     } else {
                         format!("TIDAK terisolasi (berbagi dengan {})", others.join(", "))
                     };
-                    (group, isolation)
+                    (group, isolation, others.is_empty())
                 }
-                Err(err) => ("-".into(), format!("status isolasi tidak diketahui: {err}")),
+                Err(err) => (
+                    "-".into(),
+                    format!("status isolasi tidak diketahui: {err}"),
+                    false,
+                ),
             };
             let kind = if gpu_function(*class) { "GPU" } else { "audio" };
             let driver = pci.driver(bdf)?.unwrap_or_else(|| "-".into());
-            println!("{bdf} {kind} | driver={driver} | IOMMU={group} | {isolation}");
+            result.push(GpuDevice {
+                bdf: bdf.clone(),
+                kind,
+                driver,
+                group,
+                isolation,
+                isolated,
+            });
         }
     }
-    Ok(())
+    Ok(result)
 }
 
 pub fn gpu_change(bdf: &str, bind: bool) -> Result<()> {

@@ -1,11 +1,9 @@
-mod config;
-mod host;
-mod qmp;
-mod vm;
-
 use anyhow::{Result, ensure};
 use clap::{Args, Parser, Subcommand};
-use config::{Store, Vm, absolute};
+use gamebox::{
+    config::{Store, Vm, absolute},
+    host, vm,
+};
 use std::{path::PathBuf, process::ExitCode};
 
 #[derive(Parser)]

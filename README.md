@@ -16,6 +16,25 @@ gamebox doctor
 
 Pastikan `~/.cargo/bin` ada di `PATH`. Aktifkan VT-x/SVM di BIOS/UEFI dan pastikan pengguna dapat membaca dan menulis `/dev/kvm` (biasanya melalui grup `kvm`; login ulang setelah mengubah grup). Jalankan VM sebagai pengguna biasa, bukan root.
 
+## Manajer desktop
+
+`cargo install --locked --path .` memasang dua program: `gamebox` (CLI) dan `gamebox-gui` (manajer desktop untuk X11/Wayland). Jalankan `gamebox-gui` dari terminal. GUI dan CLI memakai pustaka VM dan konfigurasi yang sama.
+
+1. Klik **Periksa host** untuk melihat diagnostik KVM/QEMU yang sama dengan `gamebox doctor`.
+2. Klik **VM baru**. Beri nama, pilih **ISO Windows** dan (opsional) ISO **virtio-win**, lalu atur CPU, RAM, disk, GPU opsional, Secure Boot, dan TPM. Untuk instalasi pertama, biarkan GPU passthrough kosong. Pemilih berkas memakai portal desktop atau Zenity; jika pemilih tidak terbuka, masukkan path absolut ke ISO di kolom.
+3. Klik **Buat VM**, pilih VM dari daftar, lalu klik **Mulai**. Jendela QEMU yang terpisah menampilkan installer Windows. Klik **Matikan** untuk meminta sistem tamu berhenti lewat ACPI. **Lihat** hanya aktif jika Looking Glass telah dikonfigurasi dan kliennya terpasang.
+
+Ini memasang Windows baru pada disk virtual; belum ada fitur untuk mengimpor disk Windows dari dual-boot atau VM VirtualBox.
+
+Agar GameBox muncul di menu aplikasi:
+
+```sh
+install -Dm644 assets/io.github.avenbreaks.gamebox.desktop \
+  ~/.local/share/applications/io.github.avenbreaks.gamebox.desktop
+```
+
+Jika menu aplikasi tidak menemukan `gamebox-gui`, buka berkas launcher yang dipasang dan ganti `Exec=gamebox-gui` dengan path absolut ke binary (`~/.cargo/bin/gamebox-gui` pada instalasi Cargo biasa; tulis path lengkap, bukan `~`). Untuk instalasi CLI saja, gunakan `cargo install --locked --path . --no-default-features`.
+
 ## Coba Windows dulu tanpa passthrough
 
 Siapkan ISO Windows dari Microsoft dan ISO [virtio-win](https://fedorapeople.org/groups/virt/virtio-win/direct-downloads/stable-virtio/). Contoh di bawah memakai Secure Boot untuk Windows 11; jika OVMF distro tidak menyediakan pasangan firmware yang dikenali, atur `firmware_code` dan `firmware_vars` dengan path absolut ke pasangan Secure Boot yang cocok (termasuk kunci Microsoft di template VARS).
@@ -93,4 +112,4 @@ Pada VM cloud, GameBox berhasil mem-boot Alpine Linux dengan KVM, OVMF, dan swtp
 
 ## English summary
 
-GameBox is an early, Linux x86_64 Rust CLI for running Windows gaming VMs on QEMU/KVM without dual boot. It manages qcow2 disks and per-VM UEFI/TPM state, controls guests through QMP, and supports optional VFIO, Looking Glass, evdev, hugepages, and vCPU affinity. Install QEMU, OVMF and swtpm, then run `cargo install --locked --path .` and `gamebox doctor`. Windows and real-hardware gaming features have not been verified.
+GameBox is an early Linux x86_64 Rust desktop manager and CLI for running Windows gaming VMs on QEMU/KVM without dual boot. It manages qcow2 disks and per-VM UEFI/TPM state, controls guests through QMP, and supports optional VFIO, Looking Glass, evdev, hugepages, and vCPU affinity. Install QEMU, OVMF and swtpm, then run `cargo install --locked --path .` and open `gamebox-gui` or run `gamebox doctor`. Windows and real-hardware gaming features have not been verified.
